@@ -16,11 +16,12 @@ export interface JsonRpcMessage {
  * Compatible directly with `@modelcontextprotocol/sdk` StreamableHTTPServerTransport `EventStore`.
  */
 export interface McpEventStore {
-  storeEvent(streamId: StreamId, message: JsonRpcMessage): Promise<EventId>;
+  storeEvent(streamId: StreamId, message: JsonRpcMessage | Record<string, unknown>): Promise<EventId>;
   replayEventsAfter(
     lastEventId: EventId,
     options: { send: (eventId: EventId, message: JsonRpcMessage) => Promise<void> },
   ): Promise<StreamId>;
+  getStreamIdForEventId?(eventId: EventId): Promise<StreamId | undefined>;
 }
 
 export interface SessionBinding {

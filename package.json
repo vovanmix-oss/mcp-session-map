@@ -1,16 +1,22 @@
 {
   "name": "mcp-session-map",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Zero-dependency stateless resumability EventStore and bidirectional sessionId <-> streamId routing engine for @modelcontextprotocol/sdk Streamable HTTP across Memory, File WAL, SQL (Postgres/SQLite), and Redis/Valkey.",
   "license": "MIT",
   "author": "vovanmix",
   "type": "module",
-  "main": "./dist/index.js",
-  "types": "./dist/index.d.ts",
+  "main": "./dist/cjs/index.js",
+  "types": "./dist/esm/index.d.ts",
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "default": "./dist/index.js"
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.js"
+      }
     }
   },
   "files": [
@@ -23,7 +29,7 @@
   },
   "sideEffects": false,
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && tsc -p tsconfig.cjs.json && node -e \"const fs=require('node:fs');fs.writeFileSync('dist/cjs/package.json','{\\\"type\\\":\\\"commonjs\\\"}\\n')\"",
     "prepare": "npm run build",
     "typecheck": "tsc --noEmit",
     "test": "npm run build && tsc -p tsconfig.test.json && node --test dist-test/tests/*.test.js"
@@ -51,5 +57,6 @@
   "devDependencies": {
     "@types/node": "^22.13.10",
     "typescript": "^5.8.2"
-  }
+  },
+  "module": "./dist/esm/index.js"
 }

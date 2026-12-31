@@ -154,3 +154,28 @@ test('RedisSessionEventStore executes multi-node sorted-set event storage, repla
   await rStore.revokeSession('sess-redis-1');
   assert.equal(await rStore.resolveSessionForStream('str-1'), null);
 });
+
+test('getStreamIdForEventId, SDK empty priming events, monotonic post-TTL seq, and CJS export', async () => {
+  let clock = 1_000;
+  const store = new MemorySessionEventStore({ defaultTtlMs: 500, now: () => clock });
+  const primingId = await store.storeEvent('_GET_stream', {});
+  assert.equal(await store.getStreamIdForEventId(primingId), '_GET_stream');
+  assert.equal(await store.getStreamIdForEventId('not-an-event-id'), undefined);
+  assert.equal(await store.getStreamIdForEventId(encodeEventId('foreign-stream', 1)), undefined);
+
+  const ev2 = await store.storeEvent('_GET_stream', { jsonrpc: '2.0', method: 'notifications/message', params: { n: 1 } });
+  await store.storeEvent('_GET_stream', {});
+  const ev4 = await store.storeEvent('_GET_stream', { jsonrpc: '2.0', method: 'notifications/message', params: { n: 2 } });
+
+  const replayed: string[] = [];
+  await store.replayEventsAfter(primingId, {
+    send: async (id) => {
+      replayed.push(id);
+    },
+  });
+  assert.deepEqual(replayed, [ev2, ev4]);
+
+  clock += 1_000;
+  const postExpiryId = await store.storeEvent('_GET_stream', { jsonrpc: '2.0', method: 'ping' });
+  assert.equal(decodeEventId(postExpiryId).seq, 5);
+});

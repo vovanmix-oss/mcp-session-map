@@ -49,13 +49,8 @@ export class MemorySessionEventStore implements SessionStreamStore {
         this.streams.delete(sId);
       }
     }
-    for (const [sId, entry] of this.streams) {
-      const kept = entry.events.filter((e) => e.expiresAtMs > t);
-      if (kept.length === 0 && !this.streamToBinding.has(sId)) {
-        this.streams.delete(sId);
-      } else {
-        entry.events = kept;
-      }
+    for (const [, entry] of this.streams) {
+      entry.events = entry.events.filter((e) => e.expiresAtMs > t);
     }
   }
 
@@ -108,7 +103,17 @@ export class MemorySessionEventStore implements SessionStreamStore {
     }
   }
 
-  async storeEvent(streamId: StreamId, message: JsonRpcMessage): Promise<EventId> {
+  async getStreamIdForEventId(eventId: EventId): Promise<StreamId | undefined> {
+    this.purgeExpired();
+    try {
+      const { streamId } = decodeEventId(eventId);
+      return this.streams.has(streamId) ? streamId : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async storeEvent(streamId: StreamId, message: JsonRpcMessage | Record<string, unknown>): Promise<EventId> {
     this.purgeExpired();
     const now = this.now();
     let bucket = this.streams.get(streamId);
@@ -121,7 +126,7 @@ export class MemorySessionEventStore implements SessionStreamStore {
     bucket.events.push({
       seq: bucket.lastSeq,
       eventId,
-      message,
+      message: message as JsonRpcMessage,
       storedAtMs: now,
       expiresAtMs: now + this.defaultTtlMs,
     });
@@ -147,7 +152,7 @@ export class MemorySessionEventStore implements SessionStreamStore {
       return streamId;
     }
     for (const ev of bucket.events) {
-      if (ev.seq > seq) {
+      if (ev.seq > seq && ev.message && 'jsonrpc' in ev.message) {
         await options.send(ev.eventId, ev.message);
       }
     }
@@ -225,7 +230,12 @@ export class FileWalSessionEventStore extends MemorySessionEventStore {
     return b;
   }
 
-  override async storeEvent(streamId: StreamId, message: JsonRpcMessage): Promise<EventId> {
+  override async getStreamIdForEventId(eventId: EventId): Promise<StreamId | undefined> {
+    await this.init();
+    return await super.getStreamIdForEventId(eventId);
+  }
+
+  override async storeEvent(streamId: StreamId, message: JsonRpcMessage | Record<string, unknown>): Promise<EventId> {
     await this.init();
     const eventId = await super.storeEvent(streamId, message);
     const bucket = this.streams.get(streamId)!;
@@ -355,7 +365,17 @@ export class RedisSessionEventStore implements SessionStreamStore {
     await this.redis.exec('DEL', this.sessionSetKey(sessionId));
   }
 
-  async storeEvent(streamId: StreamId, message: JsonRpcMessage): Promise<EventId> {
+  async getStreamIdForEventId(eventId: EventId): Promise<StreamId | undefined> {
+    try {
+      const { streamId } = decodeEventId(eventId);
+      const exists = Number(await this.redis.exec('EXISTS', this.streamSeqKey(streamId)));
+      return exists > 0 ? streamId : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async storeEvent(streamId: StreamId, message: JsonRpcMessage | Record<string, unknown>): Promise<EventId> {
     const seqNum = Number(await this.redis.exec('INCR', this.streamSeqKey(streamId)));
     const eventId = encodeEventId(streamId, seqNum);
     const entry = JSON.stringify({ seq: seqNum, eventId, message });
