@@ -1,0 +1,156 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import {
+  FileWalSessionEventStore,
+  MemorySessionEventStore,
+  RedisSessionEventStore,
+  decodeEventId,
+  encodeEventId,
+  type JsonRpcMessage,
+  type RedisCommandExecutor,
+} from '../src/index.js';
+
+test('encodeEventId/decodeEventId O(1) self-routing and MemorySessionEventStore ring-buffer + TTL expiry', async () => {
+  let clock = 1_000_000;
+  const store = new MemorySessionEventStore({
+    defaultTtlMs: 5000,
+    maxEventsPerStream: 3,
+    now: () => clock,
+  });
+
+  await store.bindSessionStream('sess-alpha', 'stream-get-1', { workerOwner: 'pod-a' });
+  await store.bindSessionStream('sess-alpha', 'stream-post-2', { workerOwner: 'pod-b' });
+
+  assert.equal(await store.resolveSessionForStream('stream-post-2'), 'sess-alpha');
+  assert.deepEqual((await store.listStreamsForSession('sess-alpha')).sort(), ['stream-get-1', 'stream-post-2']);
+
+  const e1 = await store.storeEvent('stream-post-2', { jsonrpc: '2.0', method: 'notifications/progress', params: { step: 1 } });
+  const e2 = await store.storeEvent('stream-post-2', { jsonrpc: '2.0', method: 'notifications/progress', params: { step: 2 } });
+  const e3 = await store.storeEvent('stream-post-2', { jsonrpc: '2.0', method: 'notifications/progress', params: { step: 3 } });
+  const e4 = await store.storeEvent('stream-post-2', { jsonrpc: '2.0', id: 1, result: { done: true } });
+
+  assert.deepEqual(decodeEventId(e2), { streamId: 'stream-post-2', seq: 2 });
+  void e1;
+  void e3;
+  void e4;
+
+  const replayed: JsonRpcMessage[] = [];
+  const recoveredStream = await store.replayEventsAfter(e2, {
+    send: async (_id, msg) => {
+      replayed.push(msg);
+    },
+  });
+  assert.equal(recoveredStream, 'stream-post-2');
+  assert.equal(replayed.length, 2); // step 3 and final result (e1 evicted by ring-buffer max=3)
+
+  // Advance clock past TTL -> auto-purged
+  clock += 10_000;
+  assert.equal(await store.resolveSessionForStream('stream-post-2'), null);
+});
+
+test('FileWalSessionEventStore recovers session bindings and replays events across stateless worker restart', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mcp-wal-'));
+  try {
+    const walFile = join(dir, 'events.wal.ndjson');
+    const workerA = new FileWalSessionEventStore(walFile);
+    await workerA.bindSessionStream('sess-prod-99', 'stream:sse/main');
+    const ev1 = await workerA.storeEvent('stream:sse/main', { jsonrpc: '2.0', method: 'ping', id: 1 });
+    await workerA.storeEvent('stream:sse/main', { jsonrpc: '2.0', method: 'pong', id: 2 });
+    await workerA.compact();
+
+    // Brand-new stateless worker instance boots and reads compacted WAL
+    const workerB = new FileWalSessionEventStore(walFile);
+    assert.equal(await workerB.resolveSessionForStream('stream:sse/main'), 'sess-prod-99');
+
+    const received: number[] = [];
+    const sId = await workerB.replayEventsAfter(ev1, {
+      send: async (_id, msg) => {
+        received.push(Number(msg.id));
+      },
+    });
+    assert.equal(sId, 'stream:sse/main');
+    assert.deepEqual(received, [2]);
+    assert.ok(encodeEventId('s', 1).endsWith('.000000000001'));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('RedisSessionEventStore executes multi-node sorted-set event storage, replay, and revocation', async () => {
+  // Deterministic in-memory Redis protocol simulator verifying ZADD/ZRANGEBYSCORE/SET/SADD semantics
+  const kv = new Map<string, string>();
+  const sets = new Map<string, Set<string>>();
+  const zsets = new Map<string, { score: number; member: string }[]>();
+
+  const mockRedis: RedisCommandExecutor = {
+    async exec(cmd, ...args) {
+      switch (cmd) {
+        case 'SET':
+          kv.set(String(args[0]), String(args[1]));
+          return 'OK';
+        case 'GET':
+          return kv.get(String(args[0])) ?? null;
+        case 'INCR': {
+          const cur = Number(kv.get(String(args[0])) ?? '0') + 1;
+          kv.set(String(args[0]), String(cur));
+          return cur;
+        }
+        case 'SADD': {
+          const k = String(args[0]);
+          const s = sets.get(k) ?? new Set<string>();
+          s.add(String(args[1]));
+          sets.set(k, s);
+          return 1;
+        }
+        case 'SMEMBERS':
+          return Array.from(sets.get(String(args[0])) ?? []);
+        case 'ZADD': {
+          const k = String(args[0]);
+          const arr = zsets.get(k) ?? [];
+          arr.push({ score: Number(args[1]), member: String(args[2]) });
+          arr.sort((a, b) => a.score - b.score);
+          zsets.set(k, arr);
+          return 1;
+        }
+        case 'ZRANGEBYSCORE': {
+          const arr = zsets.get(String(args[0])) ?? [];
+          const minExclusive = Number(String(args[1]).replace(/^\(/, ''));
+          return arr.filter((x) => x.score > minExclusive).map((x) => x.member);
+        }
+        case 'DEL':
+          for (const a of args) {
+            kv.delete(String(a));
+            sets.delete(String(a));
+            zsets.delete(String(a));
+          }
+          return args.length;
+        case 'EXPIRE':
+        case 'ZREMRANGEBYSCORE':
+          return 1;
+        default:
+          throw new Error(`Unhandled command ${cmd}`);
+      }
+    },
+  };
+
+  const rStore = new RedisSessionEventStore(mockRedis);
+  await rStore.bindSessionStream('sess-redis-1', 'str-1');
+  assert.equal(await rStore.resolveSessionForStream('str-1'), 'sess-redis-1');
+
+  const id1 = await rStore.storeEvent('str-1', { jsonrpc: '2.0', id: 10, result: 'a' });
+  await rStore.storeEvent('str-1', { jsonrpc: '2.0', id: 11, result: 'b' });
+
+  const out: string[] = [];
+  await rStore.replayEventsAfter(id1, {
+    send: async (_id, m) => {
+      out.push(String(m.result));
+    },
+  });
+  assert.deepEqual(out, ['b']);
+
+  await rStore.revokeSession('sess-redis-1');
+  assert.equal(await rStore.resolveSessionForStream('str-1'), null);
+});
