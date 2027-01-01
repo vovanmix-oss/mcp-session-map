@@ -1,6 +1,6 @@
 {
   "name": "mcp-session-map",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Zero-dependency stateless resumability EventStore and bidirectional sessionId <-> streamId routing engine for @modelcontextprotocol/sdk Streamable HTTP across Memory, File WAL, SQL (Postgres/SQLite), and Redis/Valkey.",
   "license": "MIT",
   "author": "vovanmix",
@@ -22,7 +22,8 @@
   "files": [
     "dist",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "llms.txt"
   ],
   "engines": {
     "node": ">=18.18.0"

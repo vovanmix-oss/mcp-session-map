@@ -18,6 +18,11 @@ export interface StoreConfig {
   now?: () => number;
 }
 
+export interface FileWalStoreConfig extends StoreConfig {
+  /** If true, skips any malformed NDJSON line anywhere in the WAL instead of only a torn final line. */
+  ignoreCorruptLines?: boolean;
+}
+
 interface StoredEvent {
   seq: number;
   eventId: EventId;
@@ -40,12 +45,21 @@ export class MemorySessionEventStore implements SessionStreamStore {
     this.now = config.now ?? (() => Date.now());
   }
 
+  protected detachStreamFromSession(sessionId: SessionId, streamId: StreamId): void {
+    const prevSet = this.sessionToStreams.get(sessionId);
+    if (!prevSet) return;
+    prevSet.delete(streamId);
+    if (prevSet.size === 0) {
+      this.sessionToStreams.delete(sessionId);
+    }
+  }
+
   protected purgeExpired(): void {
     const t = this.now();
     for (const [sId, binding] of this.streamToBinding) {
       if (binding.expiresAtMs <= t) {
         this.streamToBinding.delete(sId);
-        this.sessionToStreams.get(binding.sessionId)?.delete(sId);
+        this.detachStreamFromSession(binding.sessionId, sId);
         this.streams.delete(sId);
       }
     }
@@ -63,6 +77,9 @@ export class MemorySessionEventStore implements SessionStreamStore {
     const now = this.now();
     const ttl = options?.ttlMs ?? this.defaultTtlMs;
     const prev = this.streamToBinding.get(streamId);
+    if (prev && prev.sessionId !== sessionId) {
+      this.detachStreamFromSession(prev.sessionId, streamId);
+    }
     const binding: SessionBinding = {
       sessionId,
       streamId,
@@ -96,8 +113,11 @@ export class MemorySessionEventStore implements SessionStreamStore {
     const streams = this.sessionToStreams.get(sessionId);
     if (streams) {
       for (const sId of streams) {
-        this.streamToBinding.delete(sId);
-        this.streams.delete(sId);
+        const current = this.streamToBinding.get(sId);
+        if (!current || current.sessionId === sessionId) {
+          this.streamToBinding.delete(sId);
+          this.streams.delete(sId);
+        }
       }
       this.sessionToStreams.delete(sessionId);
     }
@@ -171,22 +191,54 @@ type WalRecord =
  */
 export class FileWalSessionEventStore extends MemorySessionEventStore {
   private readonly walPath: string;
+  private readonly ignoreCorruptLines: boolean;
   private loaded = false;
+  private initPromise: Promise<void> | null = null;
+  private skippedCorruptLines = 0;
 
-  constructor(walPath: string, config: StoreConfig = {}) {
+  constructor(walPath: string, config: FileWalStoreConfig = {}) {
     super(config);
     this.walPath = walPath;
+    this.ignoreCorruptLines = config.ignoreCorruptLines ?? false;
+  }
+
+  getRecoveryStats(): { loaded: boolean; skippedCorruptLines: number } {
+    return { loaded: this.loaded, skippedCorruptLines: this.skippedCorruptLines };
   }
 
   async init(): Promise<void> {
     if (this.loaded) return;
+    if (this.initPromise) return this.initPromise;
+    this.initPromise = this.loadWal().finally(() => {
+      this.initPromise = null;
+    });
+    return this.initPromise;
+  }
+
+  private async loadWal(): Promise<void> {
+    if (this.loaded) return;
     await mkdir(dirname(this.walPath), { recursive: true });
     if (existsSync(this.walPath)) {
       const content = await readFile(this.walPath, 'utf8');
-      for (const line of content.split('\n')) {
-        if (!line.trim()) continue;
-        const rec = JSON.parse(line) as WalRecord;
+      const rawLines = content.split('\n').filter((line) => line.trim().length > 0);
+      for (let i = 0; i < rawLines.length; i += 1) {
+        const line = rawLines[i]!;
+        let rec: WalRecord;
+        try {
+          rec = JSON.parse(line) as WalRecord;
+        } catch (err) {
+          const isLastLine = i === rawLines.length - 1;
+          if (isLastLine || this.ignoreCorruptLines) {
+            this.skippedCorruptLines += 1;
+            continue;
+          }
+          throw err;
+        }
         if (rec.op === 'bind') {
+          const prev = this.streamToBinding.get(rec.binding.streamId);
+          if (prev && prev.sessionId !== rec.binding.sessionId) {
+            this.detachStreamFromSession(prev.sessionId, rec.binding.streamId);
+          }
           this.streamToBinding.set(rec.binding.streamId, rec.binding);
           let set = this.sessionToStreams.get(rec.binding.sessionId);
           if (!set) {
@@ -268,6 +320,9 @@ export class FileWalSessionEventStore extends MemorySessionEventStore {
     return await super.replayEventsAfter(lastEventId, options);
   }
 
+  /**
+   * Atomically compacts the WAL file, dropping expired sessions and evicted ring-buffer events.
+   */
   async compact(): Promise<void> {
     await this.init();
     this.purgeExpired();
@@ -280,45 +335,49 @@ export class FileWalSessionEventStore extends MemorySessionEventStore {
         lines.push(JSON.stringify({ op: 'event', streamId, event: ev } satisfies WalRecord));
       }
     }
-    const tmp = `${this.walPath}.compact.tmp`;
-    await writeFile(tmp, lines.length > 0 ? lines.join('\n') + '\n' : '', 'utf8');
-    await rename(tmp, this.walPath);
+    const tmpPath = `${this.walPath}.compact.${process.pid}.${Date.now()}.tmp`;
+    await writeFile(tmpPath, lines.length > 0 ? lines.join('\n') + '\n' : '', 'utf8');
+    await rename(tmpPath, this.walPath);
   }
 }
 
-/**
- * Pluggable Redis / Valkey command executor interface (works directly with ioredis.call,
- * node-redis sendCommand, Upstash REST, or custom RESP2 clients).
- */
 export interface RedisCommandExecutor {
-  exec(command: string, ...args: (string | number)[]): Promise<unknown>;
+  exec(command: string, ...args: Array<string | number>): Promise<unknown>;
 }
 
+/**
+ * Zero-dependency Redis/Valkey adapter (bring your own `ioredis`, `node-redis`, or Upstash client).
+ */
 export class RedisSessionEventStore implements SessionStreamStore {
   private readonly redis: RedisCommandExecutor;
   private readonly prefix: string;
   private readonly ttlSec: number;
   private readonly maxEventsPerStream: number;
+  private readonly now: () => number;
 
   constructor(
     redis: RedisCommandExecutor,
-    options: { keyPrefix?: string; defaultTtlSec?: number; maxEventsPerStream?: number } = {},
+    config: StoreConfig & { keyPrefix?: string } = {},
   ) {
     this.redis = redis;
-    this.prefix = options.keyPrefix ?? 'mcp:sm:';
-    this.ttlSec = options.defaultTtlSec ?? 3600;
-    this.maxEventsPerStream = options.maxEventsPerStream ?? 1024;
+    this.prefix = config.keyPrefix ?? 'mcp:sessmap:';
+    this.ttlSec = Math.max(1, Math.ceil((config.defaultTtlMs ?? 3_600_000) / 1000));
+    this.maxEventsPerStream = config.maxEventsPerStream ?? 1024;
+    this.now = config.now ?? (() => Date.now());
   }
 
   private streamBindingKey(streamId: StreamId): string {
     return `${this.prefix}stream:${streamId}:binding`;
   }
+
   private sessionSetKey(sessionId: SessionId): string {
     return `${this.prefix}session:${sessionId}:streams`;
   }
+
   private streamSeqKey(streamId: StreamId): string {
     return `${this.prefix}stream:${streamId}:seq`;
   }
+
   private streamEventsKey(streamId: StreamId): string {
     return `${this.prefix}stream:${streamId}:events`;
   }
@@ -328,15 +387,31 @@ export class RedisSessionEventStore implements SessionStreamStore {
     streamId: StreamId,
     options?: { workerOwner?: string; metadata?: Record<string, string>; ttlMs?: number },
   ): Promise<SessionBinding> {
-    const now = Date.now();
-    const ttlSec = options?.ttlMs ? Math.max(1, Math.ceil(options.ttlMs / 1000)) : this.ttlSec;
+    const now = this.now();
+    const ttlMs = options?.ttlMs ?? this.ttlSec * 1000;
+    const ttlSec = Math.max(1, Math.ceil(ttlMs / 1000));
+
+    const prevRaw = await this.redis.exec('GET', this.streamBindingKey(streamId));
+    let createdAtMs = now;
+    if (typeof prevRaw === 'string' && prevRaw) {
+      try {
+        const prev = JSON.parse(prevRaw) as SessionBinding;
+        createdAtMs = prev.createdAtMs ?? now;
+        if (prev.sessionId && prev.sessionId !== sessionId) {
+          await this.redis.exec('SREM', this.sessionSetKey(prev.sessionId), streamId);
+        }
+      } catch {
+        // Ignore corrupt prior binding JSON and overwrite cleanly
+      }
+    }
+
     const binding: SessionBinding = {
       sessionId,
       streamId,
       ...(options?.workerOwner ? { workerOwner: options.workerOwner } : {}),
-      createdAtMs: now,
+      createdAtMs,
       updatedAtMs: now,
-      expiresAtMs: now + ttlSec * 1000,
+      expiresAtMs: now + ttlMs,
       ...(options?.metadata ? { metadata: options.metadata } : {}),
     };
     await this.redis.exec('SET', this.streamBindingKey(streamId), JSON.stringify(binding), 'EX', ttlSec);
@@ -360,7 +435,10 @@ export class RedisSessionEventStore implements SessionStreamStore {
   async revokeSession(sessionId: SessionId): Promise<void> {
     const streams = await this.listStreamsForSession(sessionId);
     for (const sId of streams) {
-      await this.redis.exec('DEL', this.streamBindingKey(sId), this.streamSeqKey(sId), this.streamEventsKey(sId));
+      const owner = await this.resolveSessionForStream(sId);
+      if (!owner || owner === sessionId) {
+        await this.redis.exec('DEL', this.streamBindingKey(sId), this.streamSeqKey(sId), this.streamEventsKey(sId));
+      }
     }
     await this.redis.exec('DEL', this.sessionSetKey(sessionId));
   }
@@ -398,6 +476,226 @@ export class RedisSessionEventStore implements SessionStreamStore {
       for (const raw of rows) {
         const parsed = JSON.parse(String(raw)) as { eventId: EventId; message: JsonRpcMessage };
         await options.send(parsed.eventId, parsed.message);
+      }
+    }
+    return streamId;
+  }
+}
+
+export type SqlDialect = 'sqlite' | 'postgres';
+
+export interface SqlExecutor {
+  query<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]>;
+  execute(sql: string, params?: unknown[]): Promise<void>;
+}
+
+export interface SqlStoreConfig extends StoreConfig {
+  dialect?: SqlDialect;
+  tablePrefix?: string;
+}
+
+/**
+ * Zero-dependency SQL adapter (bring your own `node:sqlite`, `better-sqlite3`, `pg`, or `postgres` executor).
+ */
+export class SqlSessionEventStore implements SessionStreamStore {
+  private readonly sql: SqlExecutor;
+  private readonly dialect: SqlDialect;
+  private readonly bindingsTable: string;
+  private readonly eventsTable: string;
+  private readonly defaultTtlMs: number;
+  private readonly maxEventsPerStream: number;
+  private readonly now: () => number;
+  private schemaReady = false;
+  private schemaPromise: Promise<void> | null = null;
+
+  constructor(sql: SqlExecutor, config: SqlStoreConfig = {}) {
+    this.sql = sql;
+    this.dialect = config.dialect ?? 'sqlite';
+    const prefix = (config.tablePrefix ?? 'mcp_').replace(/[^a-zA-Z0-9_]/g, '');
+    this.bindingsTable = `${prefix}session_bindings`;
+    this.eventsTable = `${prefix}stream_events`;
+    this.defaultTtlMs = config.defaultTtlMs ?? 3_600_000;
+    this.maxEventsPerStream = config.maxEventsPerStream ?? 1024;
+    this.now = config.now ?? (() => Date.now());
+  }
+
+  private p(index: number): string {
+    return this.dialect === 'postgres' ? `$${index}` : '?';
+  }
+
+  async ensureSchema(): Promise<void> {
+    if (this.schemaReady) return;
+    if (this.schemaPromise) return this.schemaPromise;
+    this.schemaPromise = (async () => {
+      await this.sql.execute(
+        `CREATE TABLE IF NOT EXISTS ${this.bindingsTable} (` +
+          `stream_id TEXT PRIMARY KEY, ` +
+          `session_id TEXT NOT NULL, ` +
+          `worker_owner TEXT, ` +
+          `metadata_json TEXT, ` +
+          `created_at_ms BIGINT NOT NULL, ` +
+          `updated_at_ms BIGINT NOT NULL, ` +
+          `expires_at_ms BIGINT NOT NULL` +
+          `)`,
+      );
+      await this.sql.execute(
+        `CREATE INDEX IF NOT EXISTS idx_${this.bindingsTable}_session ON ${this.bindingsTable} (session_id)`,
+      );
+      await this.sql.execute(
+        `CREATE TABLE IF NOT EXISTS ${this.eventsTable} (` +
+          `stream_id TEXT NOT NULL, ` +
+          `seq BIGINT NOT NULL, ` +
+          `event_id TEXT NOT NULL, ` +
+          `message_json TEXT NOT NULL, ` +
+          `stored_at_ms BIGINT NOT NULL, ` +
+          `expires_at_ms BIGINT NOT NULL, ` +
+          `PRIMARY KEY (stream_id, seq)` +
+          `)`,
+      );
+      this.schemaReady = true;
+    })().finally(() => {
+      this.schemaPromise = null;
+    });
+    return this.schemaPromise;
+  }
+
+  async purgeExpired(): Promise<void> {
+    await this.ensureSchema();
+    const t = this.now();
+    await this.sql.execute(`DELETE FROM ${this.bindingsTable} WHERE expires_at_ms <= ${this.p(1)}`, [t]);
+    await this.sql.execute(`DELETE FROM ${this.eventsTable} WHERE expires_at_ms <= ${this.p(1)}`, [t]);
+  }
+
+  async bindSessionStream(
+    sessionId: SessionId,
+    streamId: StreamId,
+    options?: { workerOwner?: string; metadata?: Record<string, string>; ttlMs?: number },
+  ): Promise<SessionBinding> {
+    await this.purgeExpired();
+    const now = this.now();
+    const ttl = options?.ttlMs ?? this.defaultTtlMs;
+    const existing = await this.sql.query<{ created_at_ms: number }>(
+      `SELECT created_at_ms FROM ${this.bindingsTable} WHERE stream_id = ${this.p(1)}`,
+      [streamId],
+    );
+    const createdAtMs = existing.length > 0 ? Number(existing[0]!.created_at_ms) : now;
+    const expiresAtMs = now + ttl;
+    const metadataJson = options?.metadata ? JSON.stringify(options.metadata) : null;
+
+    await this.sql.execute(
+      `INSERT INTO ${this.bindingsTable} (stream_id, session_id, worker_owner, metadata_json, created_at_ms, updated_at_ms, expires_at_ms) ` +
+        `VALUES (${this.p(1)}, ${this.p(2)}, ${this.p(3)}, ${this.p(4)}, ${this.p(5)}, ${this.p(6)}, ${this.p(7)}) ` +
+        `ON CONFLICT(stream_id) DO UPDATE SET ` +
+        `session_id = excluded.session_id, ` +
+        `worker_owner = excluded.worker_owner, ` +
+        `metadata_json = excluded.metadata_json, ` +
+        `updated_at_ms = excluded.updated_at_ms, ` +
+        `expires_at_ms = excluded.expires_at_ms`,
+      [streamId, sessionId, options?.workerOwner ?? null, metadataJson, createdAtMs, now, expiresAtMs],
+    );
+
+    return {
+      sessionId,
+      streamId,
+      ...(options?.workerOwner ? { workerOwner: options.workerOwner } : {}),
+      createdAtMs,
+      updatedAtMs: now,
+      expiresAtMs,
+      ...(options?.metadata ? { metadata: options.metadata } : {}),
+    };
+  }
+
+  async resolveSessionForStream(streamId: StreamId): Promise<SessionId | null> {
+    await this.purgeExpired();
+    const rows = await this.sql.query<{ session_id: string }>(
+      `SELECT session_id FROM ${this.bindingsTable} WHERE stream_id = ${this.p(1)} AND expires_at_ms > ${this.p(2)}`,
+      [streamId, this.now()],
+    );
+    return rows.length > 0 ? String(rows[0]!.session_id) : null;
+  }
+
+  async listStreamsForSession(sessionId: SessionId): Promise<StreamId[]> {
+    await this.purgeExpired();
+    const rows = await this.sql.query<{ stream_id: string }>(
+      `SELECT stream_id FROM ${this.bindingsTable} WHERE session_id = ${this.p(1)} AND expires_at_ms > ${this.p(2)} ORDER BY stream_id ASC`,
+      [sessionId, this.now()],
+    );
+    return rows.map((r) => String(r.stream_id));
+  }
+
+  async revokeSession(sessionId: SessionId): Promise<void> {
+    await this.ensureSchema();
+    const rows = await this.sql.query<{ stream_id: string }>(
+      `SELECT stream_id FROM ${this.bindingsTable} WHERE session_id = ${this.p(1)}`,
+      [sessionId],
+    );
+    for (const r of rows) {
+      await this.sql.execute(`DELETE FROM ${this.eventsTable} WHERE stream_id = ${this.p(1)}`, [r.stream_id]);
+    }
+    await this.sql.execute(`DELETE FROM ${this.bindingsTable} WHERE session_id = ${this.p(1)}`, [sessionId]);
+  }
+
+  async getStreamIdForEventId(eventId: EventId): Promise<StreamId | undefined> {
+    await this.purgeExpired();
+    try {
+      const { streamId } = decodeEventId(eventId);
+      const rows = await this.sql.query<{ found: number }>(
+        `SELECT 1 AS found FROM ${this.eventsTable} WHERE stream_id = ${this.p(1)} AND expires_at_ms > ${this.p(2)} LIMIT 1`,
+        [streamId, this.now()],
+      );
+      return rows.length > 0 ? streamId : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async storeEvent(streamId: StreamId, message: JsonRpcMessage | Record<string, unknown>): Promise<EventId> {
+    await this.purgeExpired();
+    const now = this.now();
+    const expiresAtMs = now + this.defaultTtlMs;
+    const rows = await this.sql.query<{ max_seq: number | null }>(
+      `SELECT MAX(seq) AS max_seq FROM ${this.eventsTable} WHERE stream_id = ${this.p(1)}`,
+      [streamId],
+    );
+    const nextSeq = (rows.length > 0 && rows[0]!.max_seq != null ? Number(rows[0]!.max_seq) : 0) + 1;
+    const eventId = encodeEventId(streamId, nextSeq);
+
+    await this.sql.execute(
+      `INSERT INTO ${this.eventsTable} (stream_id, seq, event_id, message_json, stored_at_ms, expires_at_ms) ` +
+        `VALUES (${this.p(1)}, ${this.p(2)}, ${this.p(3)}, ${this.p(4)}, ${this.p(5)}, ${this.p(6)})`,
+      [streamId, nextSeq, eventId, JSON.stringify(message), now, expiresAtMs],
+    );
+
+    if (nextSeq > this.maxEventsPerStream) {
+      await this.sql.execute(
+        `DELETE FROM ${this.eventsTable} WHERE stream_id = ${this.p(1)} AND seq <= ${this.p(2)}`,
+        [streamId, nextSeq - this.maxEventsPerStream],
+      );
+    }
+
+    await this.sql.execute(
+      `UPDATE ${this.bindingsTable} SET updated_at_ms = ${this.p(1)}, expires_at_ms = ${this.p(2)} WHERE stream_id = ${this.p(3)}`,
+      [now, expiresAtMs, streamId],
+    );
+
+    return eventId;
+  }
+
+  async replayEventsAfter(
+    lastEventId: EventId,
+    options: { send: (eventId: EventId, message: JsonRpcMessage) => Promise<void> },
+  ): Promise<StreamId> {
+    await this.purgeExpired();
+    const { streamId, seq } = decodeEventId(lastEventId);
+    const rows = await this.sql.query<{ event_id: string; message_json: string }>(
+      `SELECT event_id, message_json FROM ${this.eventsTable} ` +
+        `WHERE stream_id = ${this.p(1)} AND seq > ${this.p(2)} AND expires_at_ms > ${this.p(3)} ORDER BY seq ASC`,
+      [streamId, seq, this.now()],
+    );
+    for (const r of rows) {
+      const msg = JSON.parse(String(r.message_json)) as JsonRpcMessage;
+      if (msg && 'jsonrpc' in msg) {
+        await options.send(String(r.event_id), msg);
       }
     }
     return streamId;

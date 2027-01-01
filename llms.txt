@@ -1,0 +1,28 @@
+# mcp-session-map
+
+Zero-dependency stateless resumability `EventStore` and bidirectional `sessionId <-> streamId` routing engine for `@modelcontextprotocol/sdk` Streamable HTTP.
+
+## Install
+`npm install mcp-session-map`
+
+## Exports (`import { ... } from 'mcp-session-map'`)
+- `encodeEventId(streamId: string, seq: number): string` — O(1) self-routing `<base64url(streamId)>.<12-digit-seq>`.
+- `decodeEventId(eventId: string): { streamId: string; seq: number }` — Throws on malformed IDs.
+- `MemorySessionEventStore(config?: StoreConfig)` — In-memory ring buffer + TTL store.
+- `FileWalSessionEventStore(walPath: string, config?: FileWalStoreConfig)` — Crash-safe append-only NDJSON WAL store with torn-tail recovery (`getRecoveryStats()`, `compact()`).
+- `RedisSessionEventStore(redis: RedisCommandExecutor, config?)` — Bring-your-own Redis/Valkey executor (`exec(cmd, ...args)`).
+- `SqlSessionEventStore(sql: SqlExecutor, config?: { dialect?: 'sqlite' | 'postgres'; tablePrefix?: string })` — Bring-your-own SQLite (`node:sqlite`, `better-sqlite3`) or Postgres (`pg`) executor (`query`, `execute`).
+
+## Store Contract (`SessionStreamStore extends McpEventStore`)
+- `bindSessionStream(sessionId, streamId, { workerOwner?, metadata?, ttlMs? })`: Re-binding an existing `streamId` to a new `sessionId` atomically detaches it from the old session.
+- `resolveSessionForStream(streamId): Promise<string | null>`
+- `listStreamsForSession(sessionId): Promise<string[]>`
+- `revokeSession(sessionId): Promise<void>` — Deletes only streams currently owned by `sessionId`.
+- `storeEvent(streamId, message): Promise<EventId>`
+- `replayEventsAfter(lastEventId, { send }): Promise<StreamId>`
+- `getStreamIdForEventId(eventId): Promise<StreamId | undefined>`
+
+## Gotchas for Coding Agents
+- Pass the store instance directly as `eventStore` to `@modelcontextprotocol/sdk` `StreamableHTTPServerTransport`.
+- For `SqlSessionEventStore`, set `dialect: 'postgres'` for `$1, $2` placeholders; default `'sqlite'` uses `?`. Schema is auto-created on first call (`ensureSchema()`).
+- `FileWalSessionEventStore.init()` is idempotent and concurrency-safe; a truncated trailing WAL line from a mid-write crash is skipped automatically.
