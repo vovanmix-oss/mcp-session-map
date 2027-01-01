@@ -64,6 +64,9 @@ export function decodeEventId(eventId: EventId): { streamId: StreamId; seq: numb
   }
   const b64 = eventId.slice(0, dot);
   const seqStr = eventId.slice(dot + 1);
+  if (!/^[A-Za-z0-9_-]+$/.test(b64)) {
+    throw new Error(`Malformed base64url streamId in MCP EventId '${eventId}'`);
+  }
   if (!/^\d{1,15}$/.test(seqStr)) {
     throw new Error(`Malformed sequence in MCP EventId '${eventId}'`);
   }

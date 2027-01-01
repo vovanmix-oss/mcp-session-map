@@ -127,7 +127,8 @@ export class MemorySessionEventStore implements SessionStreamStore {
     this.purgeExpired();
     try {
       const { streamId } = decodeEventId(eventId);
-      return this.streams.has(streamId) ? streamId : undefined;
+      const bucket = this.streams.get(streamId);
+      return bucket && bucket.events.length > 0 ? streamId : undefined;
     } catch {
       return undefined;
     }
@@ -194,7 +195,14 @@ export class FileWalSessionEventStore extends MemorySessionEventStore {
   private readonly ignoreCorruptLines: boolean;
   private loaded = false;
   private initPromise: Promise<void> | null = null;
+  private writeQueue: Promise<void> = Promise.resolve();
   private skippedCorruptLines = 0;
+
+  private enqueueWrite<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.writeQueue.then(fn, fn);
+    this.writeQueue = next.then(() => undefined, () => undefined);
+    return next;
+  }
 
   constructor(walPath: string, config: FileWalStoreConfig = {}) {
     super(config);
@@ -253,7 +261,9 @@ export class FileWalSessionEventStore extends MemorySessionEventStore {
             this.streams.set(rec.streamId, b);
           }
           b.lastSeq = Math.max(b.lastSeq, rec.event.seq);
-          b.events.push(rec.event);
+          if (!b.events.some((e) => e.seq === rec.event.seq)) {
+            b.events.push(rec.event);
+          }
           if (b.events.length > this.maxEventsPerStream) {
             b.events.splice(0, b.events.length - this.maxEventsPerStream);
           }
@@ -266,20 +276,17 @@ export class FileWalSessionEventStore extends MemorySessionEventStore {
     this.loaded = true;
   }
 
-  private async appendRecord(rec: WalRecord): Promise<void> {
-    await this.init();
-    await appendFile(this.walPath, JSON.stringify(rec) + '\n', 'utf8');
-  }
-
   override async bindSessionStream(
     sessionId: SessionId,
     streamId: StreamId,
     options?: { workerOwner?: string; metadata?: Record<string, string>; ttlMs?: number },
   ): Promise<SessionBinding> {
     await this.init();
-    const b = await super.bindSessionStream(sessionId, streamId, options);
-    await this.appendRecord({ op: 'bind', binding: b });
-    return b;
+    return await this.enqueueWrite(async () => {
+      const b = await super.bindSessionStream(sessionId, streamId, options);
+      await appendFile(this.walPath, JSON.stringify({ op: 'bind', binding: b } satisfies WalRecord) + '\n', 'utf8');
+      return b;
+    });
   }
 
   override async getStreamIdForEventId(eventId: EventId): Promise<StreamId | undefined> {
@@ -289,11 +296,13 @@ export class FileWalSessionEventStore extends MemorySessionEventStore {
 
   override async storeEvent(streamId: StreamId, message: JsonRpcMessage | Record<string, unknown>): Promise<EventId> {
     await this.init();
-    const eventId = await super.storeEvent(streamId, message);
-    const bucket = this.streams.get(streamId)!;
-    const ev = bucket.events[bucket.events.length - 1]!;
-    await this.appendRecord({ op: 'event', streamId, event: ev });
-    return eventId;
+    return await this.enqueueWrite(async () => {
+      const eventId = await super.storeEvent(streamId, message);
+      const bucket = this.streams.get(streamId)!;
+      const ev = bucket.events[bucket.events.length - 1]!;
+      await appendFile(this.walPath, JSON.stringify({ op: 'event', streamId, event: ev } satisfies WalRecord) + '\n', 'utf8');
+      return eventId;
+    });
   }
 
   override async resolveSessionForStream(streamId: StreamId): Promise<SessionId | null> {
@@ -308,8 +317,10 @@ export class FileWalSessionEventStore extends MemorySessionEventStore {
 
   override async revokeSession(sessionId: SessionId): Promise<void> {
     await this.init();
-    await super.revokeSession(sessionId);
-    await this.appendRecord({ op: 'revoke', sessionId });
+    await this.enqueueWrite(async () => {
+      await super.revokeSession(sessionId);
+      await appendFile(this.walPath, JSON.stringify({ op: 'revoke', sessionId } satisfies WalRecord) + '\n', 'utf8');
+    });
   }
 
   override async replayEventsAfter(
@@ -325,19 +336,21 @@ export class FileWalSessionEventStore extends MemorySessionEventStore {
    */
   async compact(): Promise<void> {
     await this.init();
-    this.purgeExpired();
-    const lines: string[] = [];
-    for (const binding of this.streamToBinding.values()) {
-      lines.push(JSON.stringify({ op: 'bind', binding } satisfies WalRecord));
-    }
-    for (const [streamId, bucket] of this.streams) {
-      for (const ev of bucket.events) {
-        lines.push(JSON.stringify({ op: 'event', streamId, event: ev } satisfies WalRecord));
+    await this.enqueueWrite(async () => {
+      this.purgeExpired();
+      const lines: string[] = [];
+      for (const binding of this.streamToBinding.values()) {
+        lines.push(JSON.stringify({ op: 'bind', binding } satisfies WalRecord));
       }
-    }
-    const tmpPath = `${this.walPath}.compact.${process.pid}.${Date.now()}.tmp`;
-    await writeFile(tmpPath, lines.length > 0 ? lines.join('\n') + '\n' : '', 'utf8');
-    await rename(tmpPath, this.walPath);
+      for (const [streamId, bucket] of this.streams) {
+        for (const ev of bucket.events) {
+          lines.push(JSON.stringify({ op: 'event', streamId, event: ev } satisfies WalRecord));
+        }
+      }
+      const tmpPath = `${this.walPath}.compact.${process.pid}.${Date.now()}.tmp`;
+      await writeFile(tmpPath, lines.length > 0 ? lines.join('\n') + '\n' : '', 'utf8');
+      await rename(tmpPath, this.walPath);
+    });
   }
 }
 
@@ -475,7 +488,9 @@ export class RedisSessionEventStore implements SessionStreamStore {
     if (Array.isArray(rows)) {
       for (const raw of rows) {
         const parsed = JSON.parse(String(raw)) as { eventId: EventId; message: JsonRpcMessage };
-        await options.send(parsed.eventId, parsed.message);
+        if (parsed.message && 'jsonrpc' in parsed.message) {
+          await options.send(parsed.eventId, parsed.message);
+        }
       }
     }
     return streamId;
