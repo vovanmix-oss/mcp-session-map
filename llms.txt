@@ -1,28 +1,21 @@
 # mcp-session-map
 
-Zero-dependency stateless resumability `EventStore` and bidirectional `sessionId <-> streamId` routing engine for `@modelcontextprotocol/sdk` Streamable HTTP.
+Zero-dependency stateless resumability `EventStore`, bidirectional `sessionId <-> streamId` routing engine, **constant-time SHA-256 session credential guard**, **in-flight JSON-RPC cancellation & Streamable HTTP `POST` settlement registry**, and **SDK `#3366` replay-order verifier** for `@modelcontextprotocol/sdk` Streamable HTTP.
 
 ## Install
 `npm install mcp-session-map`
 
 ## Exports (`import { ... } from 'mcp-session-map'`)
-- `encodeEventId(streamId: string, seq: number): string` — O(1) self-routing `<base64url(streamId)>.<12-digit-seq>`.
-- `decodeEventId(eventId: string): { streamId: string; seq: number }` — Throws on malformed IDs.
-- `MemorySessionEventStore(config?: StoreConfig)` — In-memory ring buffer + TTL store.
-- `FileWalSessionEventStore(walPath: string, config?: FileWalStoreConfig)` — Crash-safe append-only NDJSON WAL store with torn-tail recovery (`getRecoveryStats()`, `compact()`).
-- `RedisSessionEventStore(redis: RedisCommandExecutor, config?)` — Bring-your-own Redis/Valkey executor (`exec(cmd, ...args)`).
-- `SqlSessionEventStore(sql: SqlExecutor, config?: { dialect?: 'sqlite' | 'postgres'; tablePrefix?: string })` — Bring-your-own SQLite (`node:sqlite`, `better-sqlite3`) or Postgres (`pg`) executor (`query`, `execute`).
+- `encodeEventId(streamId, seq)`, `decodeEventId(eventId)` — O(1) self-routing `<base64url(streamId)>.<12-digit-seq>`.
+- `MemorySessionEventStore(config?)`, `FileWalSessionEventStore(walPath, config?)`, `RedisSessionEventStore(redis, config?)`, `SqlSessionEventStore(sql, config?)` — Durable multi-replica `SessionStreamStore` & `McpEventStore` engines.
+- `SessionCredentialGuard`, `hashBearerCredential(rawHeader, pepper?)`, `SessionHijackError` — Constant-time `timingSafeEqual` SHA-256 / HMAC-SHA-256 credential-to-session binding blocking cross-tenant `Mcp-Session-Id` hijacking (`401` / `403`).
+- `InFlightRequestRegistry` — Tracks active JSON-RPC requests per `(sessionId, streamId)`, immediately aborting and settling hung Streamable HTTP `POST` streams on `notifications/cancelled` (`@modelcontextprotocol/sdk#3053`), disconnect, timeout, or session revocation.
+- `verifyStreamReplayOrder(store, lastEventId)` — Certifies `@modelcontextprotocol/sdk` `#3366` exact `streamId` preservation (no `_GET_stream` coercion), stream isolation, and strict monotonic replay ordering.
 
-## Store Contract (`SessionStreamStore extends McpEventStore`)
-- `bindSessionStream(sessionId, streamId, { workerOwner?, metadata?, ttlMs? })`: Re-binding an existing `streamId` to a new `sessionId` atomically detaches it from the old session.
-- `resolveSessionForStream(streamId): Promise<string | null>`
-- `listStreamsForSession(sessionId): Promise<string[]>`
-- `revokeSession(sessionId): Promise<void>` — Deletes only streams currently owned by `sessionId`.
-- `storeEvent(streamId, message): Promise<EventId>`
-- `replayEventsAfter(lastEventId, { send }): Promise<StreamId>`
-- `getStreamIdForEventId(eventId): Promise<StreamId | undefined>`
-
-## Gotchas for Coding Agents
-- Pass the store instance directly as `eventStore` to `@modelcontextprotocol/sdk` `StreamableHTTPServerTransport`.
-- For `SqlSessionEventStore`, set `dialect: 'postgres'` for `$1, $2` placeholders; default `'sqlite'` uses `?`. Schema is auto-created on first call (`ensureSchema()`).
-- `FileWalSessionEventStore.init()` is idempotent and concurrency-safe; a truncated trailing WAL line from a mid-write crash is skipped automatically.
+## CLI (`npx mcp-session-map`)
+- `mcp-session-map encode <streamId> <seq> [--json]`
+- `mcp-session-map decode <eventId> [--json]`
+- `mcp-session-map hash-credential <tokenOrBearerHeader> [--pepper <secret>] [--json]`
+- `mcp-session-map audit-replay <walPath> <lastEventId> [--json]`
+- `mcp-session-map inspect-wal|compact-wal <walPath> [--json]`
+- Exit codes: `0` ok, `1` invalid EventId / replay violation / corrupt WAL, `2` usage or I/O error.

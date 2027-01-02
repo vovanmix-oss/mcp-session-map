@@ -1,17 +1,43 @@
 # mcp-session-map
 
-Zero-dependency stateless resumability `EventStore` and bidirectional **`sessionId <-> streamId`** routing engine for `@modelcontextprotocol/sdk` Streamable HTTP servers — directly solving [`modelcontextprotocol/typescript-sdk#892`](https://github.com/modelcontextprotocol/typescript-sdk/issues/892) and [`#1058`](https://github.com/modelcontextprotocol/typescript-sdk/issues/1058) for multi-node horizontal scaling and worker restarts.
+Zero-dependency **MCP Streamable HTTP `EventStore`**, **O(1) `sessionId <-> streamId` multi-replica router**, **constant-time SHA-256 session credential binding guard**, **in-flight JSON-RPC cancellation & `POST` settlement registry**, and **SDK `#3366` ordered-replay verifier** across Memory, crash-safe File WAL, Redis/Valkey, and SQL (SQLite/PostgreSQL).
 
-## Included Backends
+## Why `mcp-session-map`?
 
-1. **`MemorySessionEventStore`**: Bounded per-stream ring-buffer + TTL sweep for single-process servers and conformance tests.
-2. **`FileWalSessionEventStore`**: Crash-safe append-only NDJSON Write-Ahead Log with atomic compaction for local-first agents without external databases.
-3. **`SqlSessionEventStore`**: Driver-agnostic parameterized SQL adapter supporting PostgreSQL (`pg`) and SQLite (`node:sqlite` / `better-sqlite3`).
-4. **`RedisSessionEventStore`**: Pluggable Redis/Valkey adapter (bring-your-own `RedisCommandExecutor` compatible with `ioredis`, `node-redis`, or Upstash) storing session bindings, stream cursors, and replayable JSON-RPC frames with automatic TTL expiration.
+`@modelcontextprotocol/sdk` ships only a single-process `InMemoryEventStore`, leaving four production gaps in horizontally scaled Streamable HTTP deployments:
+1. **Multi-Replica `Last-Event-ID` Resumability (`Memory`, `FileWal`, `Redis/Valkey`, `SQLite/Postgres`):** Encodes self-routing `<base64url(streamId)>.<12-digit-seq>` event IDs so any stateless worker recovers `streamId` in O(1) and replays missed SSE frames in strict stored order.
+2. **SDK `#3366` Per-Stream Replay Isolation (`verifyStreamReplayOrder`):** Certifies that `replayEventsAfter(lastEventId)` returns the exact requested `streamId` unchanged (never coercing to legacy `_GET_stream`), never leaks cross-stream frames, and never repeats sequence numbers.
+3. **Cross-Tenant `Mcp-Session-Id` Hijack Prevention (`SessionCredentialGuard`):** Binds each initialized `Mcp-Session-Id` to a 32-byte SHA-256 / HMAC-SHA-256 digest of the caller's `Authorization` token without persisting plaintext secrets, rejecting cross-tenant session reuse across `POST`, `GET`, and `DELETE /mcp` via `crypto.timingSafeEqual`.
+4. **Deterministic Cancellation Settlement (`InFlightRequestRegistry`):** Solves hung Streamable HTTP `POST` requests on `notifications/cancelled` (`@modelcontextprotocol/sdk#3053`), stream disconnect, timeout, or `DELETE /mcp` session revocation.
 
-## Real-World Verification
+## Quick Start
 
-Run `npm run verify:real` to run a multi-worker `FileWalSessionEventStore` crash-recovery + torn-tail + atomic `compact()` + `Last-Event-ID` replay simulation (2,000 events across 20 sessions) plus `MemorySessionEventStore` TTL expiry verification.
+```ts
+import {
+  MemorySessionEventStore,
+  SessionCredentialGuard,
+  InFlightRequestRegistry,
+  verifyStreamReplayOrder,
+} from 'mcp-session-map';
+
+const store = new MemorySessionEventStore();
+const guard = new SessionCredentialGuard({ pepper: process.env.SESSION_PEPPER });
+const inflight = new InFlightRequestRegistry();
+
+guard.bindSessionCredential('sess-1', req.headers.authorization);
+await store.bindSessionStream('sess-1', 'stream-post-1');
+
+// Verify credential on subsequent POST / GET / DELETE
+guard.verifySessionCredential('sess-1', req.headers.authorization);
+
+// Settle active POST stream cleanly when client sends notifications/cancelled
+const tracked = inflight.registerRequest('sess-1', 'stream-post-1', 42);
+inflight.handleJsonRpcNotification('sess-1', {
+  jsonrpc: '2.0',
+  method: 'notifications/cancelled',
+  params: { requestId: 42, reason: 'User cancelled' },
+});
+```
 
 ## License
 
