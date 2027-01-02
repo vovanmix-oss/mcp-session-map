@@ -52,7 +52,7 @@ export interface SessionStreamStore extends McpEventStore {
  */
 export function encodeEventId(streamId: StreamId, seq: number): EventId {
   if (!streamId) throw new Error('streamId must be non-empty');
-  if (!Number.isInteger(seq) || seq < 1) throw new Error(`Invalid sequence number ${seq}`);
+  if (!Number.isSafeInteger(seq) || seq < 1) throw new RangeError(`Invalid sequence number ${seq}`);
   const b64 = Buffer.from(streamId, 'utf8').toString('base64url');
   return `${b64}.${String(seq).padStart(12, '0')}`;
 }
@@ -67,12 +67,16 @@ export function decodeEventId(eventId: EventId): { streamId: StreamId; seq: numb
   if (!/^[A-Za-z0-9_-]+$/.test(b64)) {
     throw new Error(`Malformed base64url streamId in MCP EventId '${eventId}'`);
   }
-  if (!/^\d{1,15}$/.test(seqStr)) {
+  if (!/^\d{1,16}$/.test(seqStr)) {
     throw new Error(`Malformed sequence in MCP EventId '${eventId}'`);
   }
-  const streamId = Buffer.from(b64, 'base64url').toString('utf8');
+  const rawBuf = Buffer.from(b64, 'base64url');
+  const streamId = rawBuf.toString('utf8');
+  if (!streamId || Buffer.from(streamId, 'utf8').toString('base64url') !== b64) {
+    throw new Error(`Malformed non-canonical UTF-8 base64url streamId in MCP EventId '${eventId}'`);
+  }
   const seq = Number(seqStr);
-  if (!streamId || seq < 1) {
+  if (!Number.isSafeInteger(seq) || seq < 1) {
     throw new Error(`Invalid decoded MCP EventId '${eventId}'`);
   }
   return { streamId, seq };

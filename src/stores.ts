@@ -31,6 +31,18 @@ interface StoredEvent {
   expiresAtMs: number;
 }
 
+function validateStoreConfig(config: StoreConfig): { defaultTtlMs: number; maxEventsPerStream: number } {
+  const defaultTtlMs = config.defaultTtlMs ?? 3_600_000;
+  const maxEventsPerStream = config.maxEventsPerStream ?? 1024;
+  if (!Number.isFinite(defaultTtlMs) || defaultTtlMs <= 0) {
+    throw new RangeError(`defaultTtlMs must be a positive finite number, got ${defaultTtlMs}`);
+  }
+  if (!Number.isInteger(maxEventsPerStream) || maxEventsPerStream < 1) {
+    throw new RangeError(`maxEventsPerStream must be a positive integer >= 1, got ${maxEventsPerStream}`);
+  }
+  return { defaultTtlMs, maxEventsPerStream };
+}
+
 export class MemorySessionEventStore implements SessionStreamStore {
   protected readonly defaultTtlMs: number;
   protected readonly maxEventsPerStream: number;
@@ -40,8 +52,9 @@ export class MemorySessionEventStore implements SessionStreamStore {
   protected readonly sessionToStreams = new Map<SessionId, Set<StreamId>>();
 
   constructor(config: StoreConfig = {}) {
-    this.defaultTtlMs = config.defaultTtlMs ?? 3_600_000;
-    this.maxEventsPerStream = config.maxEventsPerStream ?? 1024;
+    const validated = validateStoreConfig(config);
+    this.defaultTtlMs = validated.defaultTtlMs;
+    this.maxEventsPerStream = validated.maxEventsPerStream;
     this.now = config.now ?? (() => Date.now());
   }
 
@@ -87,7 +100,7 @@ export class MemorySessionEventStore implements SessionStreamStore {
       createdAtMs: prev?.createdAtMs ?? now,
       updatedAtMs: now,
       expiresAtMs: now + ttl,
-      ...(options?.metadata ? { metadata: options.metadata } : {}),
+      ...(options?.metadata ? { metadata: { ...options.metadata } } : {}),
     };
     this.streamToBinding.set(streamId, binding);
     let set = this.sessionToStreams.get(sessionId);
@@ -96,7 +109,10 @@ export class MemorySessionEventStore implements SessionStreamStore {
       this.sessionToStreams.set(sessionId, set);
     }
     set.add(streamId);
-    return binding;
+    return {
+      ...binding,
+      ...(binding.metadata ? { metadata: { ...binding.metadata } } : {}),
+    };
   }
 
   async resolveSessionForStream(streamId: StreamId): Promise<SessionId | null> {
@@ -372,10 +388,11 @@ export class RedisSessionEventStore implements SessionStreamStore {
     redis: RedisCommandExecutor,
     config: StoreConfig & { keyPrefix?: string } = {},
   ) {
+    const validated = validateStoreConfig(config);
     this.redis = redis;
     this.prefix = config.keyPrefix ?? 'mcp:sessmap:';
-    this.ttlSec = Math.max(1, Math.ceil((config.defaultTtlMs ?? 3_600_000) / 1000));
-    this.maxEventsPerStream = config.maxEventsPerStream ?? 1024;
+    this.ttlSec = Math.max(1, Math.ceil(validated.defaultTtlMs / 1000));
+    this.maxEventsPerStream = validated.maxEventsPerStream;
     this.now = config.now ?? (() => Date.now());
   }
 
@@ -522,15 +539,26 @@ export class SqlSessionEventStore implements SessionStreamStore {
   private readonly now: () => number;
   private schemaReady = false;
   private schemaPromise: Promise<void> | null = null;
+  private writeQueue: Promise<void> = Promise.resolve();
+
+  private enqueueWrite<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.writeQueue.then(fn, fn);
+    this.writeQueue = next.then(() => undefined, () => undefined);
+    return next;
+  }
 
   constructor(sql: SqlExecutor, config: SqlStoreConfig = {}) {
+    const validated = validateStoreConfig(config);
+    const rawPrefix = config.tablePrefix ?? 'mcp_';
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(rawPrefix)) {
+      throw new RangeError(`tablePrefix must be a valid SQL identifier prefix, got '${rawPrefix}'`);
+    }
     this.sql = sql;
     this.dialect = config.dialect ?? 'sqlite';
-    const prefix = (config.tablePrefix ?? 'mcp_').replace(/[^a-zA-Z0-9_]/g, '');
-    this.bindingsTable = `${prefix}session_bindings`;
-    this.eventsTable = `${prefix}stream_events`;
-    this.defaultTtlMs = config.defaultTtlMs ?? 3_600_000;
-    this.maxEventsPerStream = config.maxEventsPerStream ?? 1024;
+    this.bindingsTable = `${rawPrefix}session_bindings`;
+    this.eventsTable = `${rawPrefix}stream_events`;
+    this.defaultTtlMs = validated.defaultTtlMs;
+    this.maxEventsPerStream = validated.maxEventsPerStream;
     this.now = config.now ?? (() => Date.now());
   }
 
@@ -665,35 +693,37 @@ export class SqlSessionEventStore implements SessionStreamStore {
   }
 
   async storeEvent(streamId: StreamId, message: JsonRpcMessage | Record<string, unknown>): Promise<EventId> {
-    await this.purgeExpired();
-    const now = this.now();
-    const expiresAtMs = now + this.defaultTtlMs;
-    const rows = await this.sql.query<{ max_seq: number | null }>(
-      `SELECT MAX(seq) AS max_seq FROM ${this.eventsTable} WHERE stream_id = ${this.p(1)}`,
-      [streamId],
-    );
-    const nextSeq = (rows.length > 0 && rows[0]!.max_seq != null ? Number(rows[0]!.max_seq) : 0) + 1;
-    const eventId = encodeEventId(streamId, nextSeq);
-
-    await this.sql.execute(
-      `INSERT INTO ${this.eventsTable} (stream_id, seq, event_id, message_json, stored_at_ms, expires_at_ms) ` +
-        `VALUES (${this.p(1)}, ${this.p(2)}, ${this.p(3)}, ${this.p(4)}, ${this.p(5)}, ${this.p(6)})`,
-      [streamId, nextSeq, eventId, JSON.stringify(message), now, expiresAtMs],
-    );
-
-    if (nextSeq > this.maxEventsPerStream) {
-      await this.sql.execute(
-        `DELETE FROM ${this.eventsTable} WHERE stream_id = ${this.p(1)} AND seq <= ${this.p(2)}`,
-        [streamId, nextSeq - this.maxEventsPerStream],
+    return await this.enqueueWrite(async () => {
+      await this.purgeExpired();
+      const now = this.now();
+      const expiresAtMs = now + this.defaultTtlMs;
+      const rows = await this.sql.query<{ max_seq: number | null }>(
+        `SELECT MAX(seq) AS max_seq FROM ${this.eventsTable} WHERE stream_id = ${this.p(1)}`,
+        [streamId],
       );
-    }
+      const nextSeq = (rows.length > 0 && rows[0]!.max_seq != null ? Number(rows[0]!.max_seq) : 0) + 1;
+      const eventId = encodeEventId(streamId, nextSeq);
 
-    await this.sql.execute(
-      `UPDATE ${this.bindingsTable} SET updated_at_ms = ${this.p(1)}, expires_at_ms = ${this.p(2)} WHERE stream_id = ${this.p(3)}`,
-      [now, expiresAtMs, streamId],
-    );
+      await this.sql.execute(
+        `INSERT INTO ${this.eventsTable} (stream_id, seq, event_id, message_json, stored_at_ms, expires_at_ms) ` +
+          `VALUES (${this.p(1)}, ${this.p(2)}, ${this.p(3)}, ${this.p(4)}, ${this.p(5)}, ${this.p(6)})`,
+        [streamId, nextSeq, eventId, JSON.stringify(message), now, expiresAtMs],
+      );
 
-    return eventId;
+      if (nextSeq > this.maxEventsPerStream) {
+        await this.sql.execute(
+          `DELETE FROM ${this.eventsTable} WHERE stream_id = ${this.p(1)} AND seq <= ${this.p(2)}`,
+          [streamId, nextSeq - this.maxEventsPerStream],
+        );
+      }
+
+      await this.sql.execute(
+        `UPDATE ${this.bindingsTable} SET updated_at_ms = ${this.p(1)}, expires_at_ms = ${this.p(2)} WHERE stream_id = ${this.p(3)}`,
+        [now, expiresAtMs, streamId],
+      );
+
+      return eventId;
+    });
   }
 
   async replayEventsAfter(
